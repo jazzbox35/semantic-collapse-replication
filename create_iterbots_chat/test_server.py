@@ -1,0 +1,127 @@
+import contextlib
+from http.client import HTTPConnection
+from io import StringIO
+import json
+from pathlib import Path
+import random
+from tempfile import TemporaryDirectory
+from threading import Thread
+import unittest
+from unittest.mock import Mock, patch
+
+from .environment import Environment
+from .referee import RefereeAgent
+from .server import Conflict, Server, Session
+
+NAMES = ["ALPHA", "BRAVO", "GAMMA"]
+
+
+def classification(name, text):
+    return dict(action_name="Speak", is_interaction=text != "quiet",
+                description="Speaking", valence="neutral",
+                group_invitation=text == "invite", agree_to_group=text == "yes",
+                targets=["BRAVO"] if text == "direct" else [])
+
+
+class Tests(unittest.TestCase):
+    def setUp(self):
+        self.output = Path(self.enterContext(TemporaryDirectory())) / "transcript.txt"
+
+
+    def test_matches_simulation(self):
+        env = Environment()
+        env.referee = Mock()
+        env.referee.parse_text.side_effect = classification
+        for name in NAMES:
+            bot = Mock()
+            bot.name = name
+            bot.decide_next.side_effect = ["hello", "invite", "quiet", "direct"]
+            bot.decide_reaction.return_value = "yes"
+            env.agents.append(bot)
+        original = StringIO()
+        events = []
+        with patch.object(random, "shuffle", random.Random(17).shuffle):
+            with contextlib.redirect_stdout(original):
+                for _ in range(4):
+                    env.action_log.clear()
+                    env.run_round()
+                    env.print_log()
+                    events.extend(env.action_log)
+        output = self.output
+        with patch.object(random, "shuffle", random.Random(17).shuffle):
+            session = Session(NAMES, 4, env.referee, output)
+            for event in events:
+                session.accept(event["actor"], event["raw_text"])
+        self.assertEqual(original.getvalue(), output.read_text())
+        self.assertTrue(session.status()["complete"])
+        with self.assertRaises(Conflict):
+            session.accept("ALPHA", "extra")
+
+    def test_arrival_order(self):
+        output = self.output
+        referee = Mock()
+        referee.parse_text.side_effect = classification
+        session = Session(NAMES, 2, referee, output)
+        for number in (1, 2):
+            for name, text in [("GAMMA", "invite"), ("BRAVO", "yes"),
+                               ("ALPHA", "yes"), ("GAMMA", "again"),
+                               ("BRAVO", "quiet"), ("ALPHA", "quiet")]:
+                self.assertFalse(output.exists())
+                session.accept(name, text)
+        self.assertEqual(list(output.parent.iterdir()), [output])
+        for number in (1, 2):
+            self.assertIn(f"Round {number} order: ['GAMMA', 'BRAVO', 'ALPHA']", output.read_text())
+        speakers = [line.split()[3] for line in output.read_text().splitlines()
+                    if line.startswith("[Round")]
+        self.assertEqual(speakers, ["GAMMA", "BRAVO", "ALPHA", "GAMMA", "BRAVO", "ALPHA"] * 2)
+        self.assertTrue(session.status()["complete"])
+
+    def test_stop_early(self):
+        referee = Mock()
+        referee.parse_text.side_effect = classification
+        session = Session(NAMES, 2, referee, self.output)
+        for name in NAMES:
+            session.accept(name, "quiet")
+        del session
+        self.assertEqual(list(self.output.parent.iterdir()), [])
+
+    def test_http_queue(self):
+        client = Mock()
+        completion = client.chat.completions.create
+        response = Mock()
+        response.choices = [Mock()]
+        response.choices[0].message.content = json.dumps(classification("", "quiet"))
+        completion.side_effect = [RuntimeError("offline"), response, response, response]
+        referee = RefereeAgent(model="openai/gpt-4o-mini", client=client)
+        output = self.output
+        session = Session(NAMES, 1, referee, output)
+        with Server(("127.0.0.1", 0), session) as server:
+            thread = Thread(target=server.serve_forever)
+            thread.start()
+
+            def request(code, body=None, mime="text/plain"):
+                conn = HTTPConnection(*server.server_address, timeout=3)
+                with contextlib.closing(conn):
+                    method, url = ("GET", "/status") if body is None else ("POST", "/messages")
+                    conn.request(method, url, body, {"Content-Type": mime})
+                    resp = conn.getresponse()
+                    self.assertEqual(resp.status, code)
+                    return json.loads(resp.read())
+
+            try:
+                self.assertEqual(request(200)["order"], [])
+                a, b, c = reversed(NAMES)
+                request(400, "invalid")
+                request(409, "UNKNOWN, hello")
+                request(502, a + ", retry")
+                self.assertFalse(output.exists())
+                request(200, a + ", hello, world")
+                request(200, json.dumps(dict(agentname=b, text="two")), "application/json")
+                self.assertTrue(request(200, c + ", three")["complete"])
+                request(409, a + ", extra")
+                self.assertEqual(completion.call_count, 4)
+                self.assertIn("said: 'hello, world'", output.read_text())
+                self.assertEqual(output.read_text().count("(MAIN)"), 3)
+            finally:
+                server.shutdown()
+                thread.join()
