@@ -11,9 +11,14 @@ python -m create_iterbots_chat.server --agents ALPHA BRAVO GAMMA --rounds 200 --
 
 The server listens on localhost port 8080 (change with `--port`). Defaults
 come from the cloned config. Use a new output path for each run. The server
-keeps the whole conversation in memory until the last configured round
-and its pending replies are complete. It then publishes one UTF-8 transcript.
-Stopping early discards the conversation and leaves no transcript.
+writes one UTF-8 transcript when the last round and its replies are complete.
+On Ctrl+C or SIGTERM (including `docker stop`), it saves all committed messages,
+including an unfinished round. Queued messages and messages still awaiting
+classification are excluded. An empty session produces an empty file.
+For a single-file Docker mount, create an empty host file with
+`touch transcript.txt`, mount it at `/data/transcript.txt` and pass
+`--output /data/transcript.txt`. The server writes in place and refuses
+nonempty files. Archive the file before starting another run. A forced kill (`SIGKILL`) cannot trigger a save.
 
 ## Sending messages
 

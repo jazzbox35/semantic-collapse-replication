@@ -76,14 +76,44 @@ class Tests(unittest.TestCase):
         self.assertEqual(speakers, ["GAMMA", "BRAVO", "ALPHA", "GAMMA", "BRAVO", "ALPHA"] * 2)
         self.assertTrue(session.status()["complete"])
 
+    def test_mounted_transcript(self):
+        self.output.touch()
+        inode = self.output.stat().st_ino
+        referee = Mock()
+        referee.parse_text.side_effect = classification
+        session = Session(NAMES, 2, referee, self.output)
+        competing = Session(NAMES, 2, referee, self.output)
+        session.accept("BRAVO", "quiet")
+        session.finish()
+        self.assertEqual(inode, self.output.stat().st_ino)
+        self.assertIn("said: 'quiet'", self.output.read_text())
+        with self.assertRaises(FileExistsError):
+            competing.finish()
+        with self.assertRaises(FileExistsError):
+            Session(NAMES, 2, referee, self.output)
+
     def test_stop_early(self):
         referee = Mock()
         referee.parse_text.side_effect = classification
         session = Session(NAMES, 2, referee, self.output)
         for name in NAMES:
             session.accept(name, "quiet")
-        del session
-        self.assertEqual(list(self.output.parent.iterdir()), [])
+        session.accept("BRAVO", "invite")
+        session.finish()
+        session.finish()
+        transcript = self.output.read_text()
+        self.assertIn("Round 1 order:", transcript)
+        self.assertIn("Round 2 order: ['BRAVO']", transcript)
+        self.assertEqual(transcript.count("said: 'invite'"), 1)
+
+    def test_stop_between_rounds(self):
+        referee = Mock()
+        referee.parse_text.side_effect = classification
+        session = Session(NAMES, 2, referee, self.output)
+        for name in NAMES:
+            session.accept(name, "quiet")
+        session.finish()
+        self.assertNotIn("Round 2", self.output.read_text())
 
     def test_http_queue(self):
         client = Mock()

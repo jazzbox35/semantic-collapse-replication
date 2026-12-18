@@ -8,8 +8,9 @@ import os
 from pathlib import Path
 from queue import Queue
 import re
+import signal
 from tempfile import NamedTemporaryFile
-from threading import Thread
+from threading import Lock, Thread
 
 from .config import OUTPUT_LOG, REFEREE_MODEL, TOTAL_ROUND
 from .environment import Environment
@@ -99,7 +100,9 @@ class Server(ThreadingHTTPServer):
         super().server_close()
         if hasattr(self, "worker"):
             self.queue.put(None)
-            self.worker.join()
+            self.session.finish()
+            # A referee request may outlast Docker's shutdown grace period.
+            self.worker.join(timeout=1)
 
 
 class Session:
@@ -112,10 +115,13 @@ class Session:
         self.rounds = rounds
         self.referee = referee
         self.output = Path(output)
-        if self.output.exists():
+        self.precreated = self.output.is_file() and self.output.stat().st_size == 0
+        if self.output.exists() and not self.precreated:
             raise FileExistsError(f"Output already exists: {self.output}")
         if not self.output.parent.is_dir():
             raise ValueError(f"Missing output directory: {self.output.parent}")
+        self.lock = Lock()
+        self.closed = False
         self.completed_rounds = []
         self.env = Environment()
         self.number = 0
@@ -137,7 +143,15 @@ class Session:
             raise Conflict("All rounds complete")
         if name not in self.names:
             raise Conflict("Unknown agent")
+        if self.closed:
+            raise Conflict("Session closed")
         data = self.referee.parse_text(name, text)
+        with self.lock:
+            if self.closed:
+                raise Conflict("Session closed")
+            self.commit(name, text, data)
+
+    def commit(self, name, text, data):
         order = self.order.copy()
         pending = self.pending.copy()
         invitation = self.invitation
@@ -167,13 +181,11 @@ class Session:
         self.env.action_log.append(entry)
         if len(order) == len(self.names) and not pending:
             try:
-                record = StringIO()
-                print(f"\n===== Round {self.number} order: {order} =====", file=record)
-                self.env.print_log(file=record)
+                record = self.render_round(order)
                 if self.number == self.rounds:
-                    self.publish(record.getvalue())
+                    self.publish(record)
                 else:
-                    self.completed_rounds.append(record.getvalue())
+                    self.completed_rounds.append(record)
                     self.start_round()
                     return
             except Exception:
@@ -183,7 +195,32 @@ class Session:
         self.pending = pending
         self.invitation = invitation
 
+    def render_round(self, order):
+        record = StringIO()
+        print(f"\n===== Round {self.number} order: {order} =====", file=record)
+        self.env.print_log(file=record)
+        return record.getvalue()
+
+    def finish(self):
+        with self.lock:
+            if self.closed:
+                return
+            self.closed = True
+            if not self.status()["complete"]:
+                self.publish(self.render_round(self.order) if self.env.action_log else "")
+
     def publish(self, last_round):
+        if self.precreated:
+            # A file bind mount must keep its inode. Never truncate an earlier run.
+            import fcntl
+            with self.output.open("r+", encoding="utf-8") as stream:
+                fcntl.flock(stream, fcntl.LOCK_EX)
+                if os.fstat(stream.fileno()).st_size:
+                    raise FileExistsError(f"Output already contains data: {self.output}")
+                stream.writelines(self.completed_rounds)
+                stream.write(last_round)
+                stream.flush()
+            return
         # Link only a complete file, without overwriting a competing run.
         with NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.output.parent,
                                 prefix=".iterbots-") as tmp:
@@ -198,6 +235,7 @@ def main():
     parser.add_argument("--agents", nargs="+", required=True)
     parser.add_argument("--rounds", type=int, default=TOTAL_ROUND)
     parser.add_argument("--output", type=Path, default=Path(OUTPUT_LOG))
+    parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8080)
     args = parser.parse_args()
     key = os.getenv("OPENROUTER_API_KEY", "").strip()
@@ -208,10 +246,20 @@ def main():
         referee = RefereeAgent(name="Judge", model="openai/" + REFEREE_MODEL, client=client)
         try:
             session = Session(args.agents, args.rounds, referee, args.output)
-            with Server(("127.0.0.1", args.port), session) as server:
-                print(f"http://127.0.0.1:{server.server_port}/status", flush=True)
+            with Server((args.host, args.port), session) as server:
+                stopping = False
+
+                def request_stop(signum, frame):
+                    nonlocal stopping
+                    stopping = True
+
+                signal.signal(signal.SIGTERM, request_stop)
+                signal.signal(signal.SIGINT, request_stop)
+                server.timeout = 0.25
+                print(f"http://{args.host}:{server.server_port}/status", flush=True)
                 print(json.dumps(session.status()), flush=True)
-                server.serve_forever()
+                while not stopping:
+                    server.handle_request()
         except KeyboardInterrupt:
             pass
         except (ValueError, OSError) as exc:
