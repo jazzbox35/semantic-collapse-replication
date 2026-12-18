@@ -21,7 +21,6 @@ import argparse
 import csv
 import hashlib
 import math
-import os
 import re
 import time
 from dataclasses import dataclass
@@ -32,8 +31,14 @@ import numpy as np
 import pandas as pd
 
 
-EMBEDDING_MODEL = "text-embedding-3-large"
-EXPECTED_EMBEDDING_DIMENSION = 3072
+if __package__:
+    from . import openrouter_client as router
+else:
+    import openrouter_client as router
+
+# Keep the provider-independent model name for existing cache metadata.
+EMBEDDING_MODEL = router.MODEL.split("/")[-1]
+EXPECTED_EMBEDDING_DIMENSION = router.DIMENSIONS
 EXPECTED_ROUNDS = 1000
 WINDOW_SIZE_ROUNDS = 10
 EXPECTED_WINDOWS = EXPECTED_ROUNDS // WINDOW_SIZE_ROUNDS
@@ -45,12 +50,12 @@ RAREFACTION_RANDOM_SEED = BASE_RANDOM_SEED + RAREFACTION_M
 DRAW_CHUNK_SIZE = 200
 EPS = 1e-12
 
-OPENAI_BATCH_SIZE = 64
-OPENAI_MAX_BATCH_CHARS = 180_000
-OPENAI_CHUNK_CHARS = 25_000
-OPENAI_MAX_PARTS = 15
-OPENAI_RETRY_ATTEMPTS = 6
-OPENAI_RETRY_BASE_SECONDS = 2.0
+OPENROUTER_BATCH_SIZE = 64
+OPENROUTER_MAX_BATCH_CHARS = 180_000
+OPENROUTER_CHUNK_CHARS = 25_000
+OPENROUTER_MAX_PARTS = 15
+OPENROUTER_RETRY_ATTEMPTS = 6
+OPENROUTER_RETRY_BASE_SECONDS = 2.0
 
 
 @dataclass(frozen=True)
@@ -277,24 +282,24 @@ def normalize_rows(x: np.ndarray) -> np.ndarray:
 
 def embedding_request_with_retry(client, inputs: Sequence[str]):
     last_error: Optional[Exception] = None
-    for attempt in range(OPENAI_RETRY_ATTEMPTS):
+    for attempt in range(OPENROUTER_RETRY_ATTEMPTS):
         try:
-            return client.embeddings.create(model=EMBEDDING_MODEL, input=list(inputs))
-        except Exception as exc:  # OpenAI exception classes vary by client version.
+            return router.embed(client, inputs)
+        except Exception as exc:  # OpenRouter exception classes vary by client version.
             last_error = exc
-            if attempt == OPENAI_RETRY_ATTEMPTS - 1:
+            if attempt == OPENROUTER_RETRY_ATTEMPTS - 1:
                 break
-            time.sleep(OPENAI_RETRY_BASE_SECONDS * (2**attempt))
-    raise RuntimeError("OpenAI embedding request failed after retries") from last_error
+            time.sleep(OPENROUTER_RETRY_BASE_SECONDS * (2**attempt))
+    raise RuntimeError("OpenRouter embedding request failed after retries") from last_error
 
 
 def split_long_text(text: str) -> List[str]:
     safe_text = text if text else " "
     parts = [
-        safe_text[index : index + OPENAI_CHUNK_CHARS]
-        for index in range(0, len(safe_text), OPENAI_CHUNK_CHARS)
+        safe_text[index : index + OPENROUTER_CHUNK_CHARS]
+        for index in range(0, len(safe_text), OPENROUTER_CHUNK_CHARS)
     ]
-    return parts[:OPENAI_MAX_PARTS] or [" "]
+    return parts[:OPENROUTER_MAX_PARTS] or [" "]
 
 
 def embed_unique_texts(
@@ -303,22 +308,14 @@ def embed_unique_texts(
 ) -> np.ndarray:
     """Embed utterances using the configured model and batching/chunking procedure."""
 
-    api_key = os.environ.get(api_key_environment_variable, "").strip()
-    if not api_key:
-        raise RuntimeError(
-            f"Environment variable {api_key_environment_variable!r} is empty; "
-            "provide compatible caches or set it and pass --allow-api"
-        )
-    from openai import OpenAI  # Imported lazily; cache-only runs need no client.
-
-    client = OpenAI(api_key=api_key)
+    client = router.create_client(api_key_environment_variable)
     result: List[Optional[np.ndarray]] = [None] * len(texts)
     normal_indices: List[int] = []
 
     for index, text in enumerate(texts):
-        if len(text) > OPENAI_CHUNK_CHARS:
+        if len(text) > OPENROUTER_CHUNK_CHARS:
             response = embedding_request_with_retry(client, split_long_text(text))
-            vectors = [np.asarray(item.embedding, dtype=np.float32) for item in response.data]
+            vectors = [np.asarray(item, dtype=np.float32) for item in response]
             result[index] = l2_normalize_vector(np.mean(vectors, axis=0))
         else:
             normal_indices.append(index)
@@ -332,9 +329,9 @@ def embed_unique_texts(
         if not batch_indices:
             return
         response = embedding_request_with_retry(client, batch_texts)
-        for index, item in zip(batch_indices, response.data):
+        for index, item in zip(batch_indices, response):
             result[index] = l2_normalize_vector(
-                np.asarray(item.embedding, dtype=np.float32)
+                np.asarray(item, dtype=np.float32)
             )
         batch_indices = []
         batch_texts = []
@@ -343,8 +340,8 @@ def embed_unique_texts(
     for index in normal_indices:
         text = texts[index] or " "
         if batch_indices and (
-            len(batch_indices) >= OPENAI_BATCH_SIZE
-            or batch_chars + len(text) > OPENAI_MAX_BATCH_CHARS
+            len(batch_indices) >= OPENROUTER_BATCH_SIZE
+            or batch_chars + len(text) > OPENROUTER_MAX_BATCH_CHARS
         ):
             flush_batch()
         batch_indices.append(index)
@@ -692,11 +689,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--allow-api",
         action="store_true",
-        help="Generate missing text-embedding-3-large caches via the OpenAI API.",
+        help="Generate missing text-embedding-3-large caches via the OpenRouter API.",
     )
     parser.add_argument(
         "--api-key-env",
-        default="OPENAI_API_KEY",
+        default=router.API_KEY_ENV,
         help="Environment variable holding the API key when --allow-api is used.",
     )
     return parser.parse_args()

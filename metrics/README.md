@@ -4,6 +4,19 @@ This directory contains the core lexical and semantic metric implementations use
 
 For the formal metric definitions and their interpretation, see the manuscript and Supplementary Information.
 
+## OpenRouter embeddings
+
+The three semantic metrics send embedding requests to OpenRouter using
+`openai/text-embedding-3-large` (3,072 dimensions). The `openai` Python
+package serves as the client for OpenRouter's compatible endpoint. Set
+`OPENROUTER_API_KEY` in your environment before generating embeddings.
+No direct OpenAI key is needed.
+
+Within-run and cross-run analyses send transcript windows to OpenRouter by
+default. Vendi reuses compatible caches, including earlier
+`text-embedding-3-large` caches, and only sends missing inputs when you pass
+`--allow-api`. Lexical diversity runs locally.
+
 ## Scripts
 
 ### `compute_lexical_diversity.py`

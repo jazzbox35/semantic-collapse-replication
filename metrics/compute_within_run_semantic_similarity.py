@@ -12,7 +12,7 @@
 1) Supply an input log and output directory on the command line.
 2) Set scientific CONFIG below:
    - REPRESENTATION = "tfidf" or "embedding"
-   - Embedding mode uses OpenAI text-embedding-3-large.
+   - Embedding mode uses text-embedding-3-large via OpenRouter.
    - WINDOW_SIZE, HOP (set HOP==WINDOW_SIZE for non-overlap: e.g., 5 means 1-5 vs 6-10)
    - DROP_INCOMPLETE_TAIL = True to drop trailing partial window
 3) Run: python compute_within_run_semantic_similarity.py --input-path FILE --output-dir PATH
@@ -23,7 +23,6 @@ import argparse
 import re
 from typing import List, Tuple, Dict
 from pathlib import Path
-import os
 
 import numpy as np
 import pandas as pd
@@ -32,7 +31,10 @@ import matplotlib.pyplot as plt
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.preprocessing import normalize as l2norm
 
-from openai import OpenAI
+if __package__:
+    from . import openrouter_client as router
+else:
+    import openrouter_client as router
 # =====================
 # ====== CONFIG =======
 # =====================
@@ -42,14 +44,10 @@ DROP_INCOMPLETE_TAIL = False              # drop last short window
 
 REPRESENTATION = "embedding"
 
-# OpenAI embedding settings
-OPENAI_EMBED_MODEL = "text-embedding-3-large"
-OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "")
-OPENAI_MAX_CHARS = 300_000
-OPENAI_CHUNK_CHARS = 25_000
-OPENAI_MAX_PARTS = 15
+OPENROUTER_MAX_CHARS = 300_000
+OPENROUTER_CHUNK_CHARS = 25_000
+OPENROUTER_MAX_PARTS = 15
 
-client = OpenAI(api_key=OPENAI_API_KEY)
 
 
 
@@ -254,36 +252,33 @@ def compare_first_last(win_vecs: np.ndarray) -> float:
         return float('nan')
     # centroids already L2-normalized -> cosine == dot
     return float((win_vecs[0] * win_vecs[-1]).sum())
-def _embed_with_openai(text: str) -> np.ndarray:
+def _embed_with_openrouter(client, text: str) -> np.ndarray:
     # Limit total length.
-    text = text[:OPENAI_MAX_CHARS]
+    text = text[:OPENROUTER_MAX_CHARS]
 
     # Split by character count to avoid overlong single inputs.
     parts = []
-    for i in range(0, min(len(text), OPENAI_MAX_CHARS), OPENAI_CHUNK_CHARS):
-        parts.append(text[i:i + OPENAI_CHUNK_CHARS])
-        if len(parts) >= OPENAI_MAX_PARTS:
+    for i in range(0, min(len(text), OPENROUTER_MAX_CHARS), OPENROUTER_CHUNK_CHARS):
+        parts.append(text[i:i + OPENROUTER_CHUNK_CHARS])
+        if len(parts) >= OPENROUTER_MAX_PARTS:
             break
 
     # One call, multiple inputs.
-    resp = client.embeddings.create(
-        model=OPENAI_EMBED_MODEL,
-        input=parts,
-    )
-    vecs = [np.array(d.embedding, dtype="float32") for d in resp.data]
+    vecs = np.asarray(router.embed(client, parts), dtype="float32")
     v = np.mean(vecs, axis=0)  # Mean-pool multiple chunks.
     return v
 
 
 def build_embeddings(corpus: List[str]):
+    client = router.create_client()
     all_vecs = []
     for txt in corpus:
-        v = _embed_with_openai(txt)
+        v = _embed_with_openrouter(client, txt)
         all_vecs.append(v)
     E = np.vstack(all_vecs).astype("float32")
     # L2-normalize embedding rows.
     E = E / (np.linalg.norm(E, axis=1, keepdims=True) + 1e-12)
-    print(f"[OPENAI] using model: {OPENAI_EMBED_MODEL}, got shape={E.shape}")
+    print(f"[OPENROUTER] using model: {router.MODEL}, got shape={E.shape}")
     return E
 
 
@@ -314,7 +309,7 @@ def main():
 
     print(f"[config] REPRESENTATION={REPRESENTATION}")
     if REPRESENTATION == "embedding":
-        print(f"[config] OPENAI_EMBED_MODEL={OPENAI_EMBED_MODEL}")
+        print(f"[config] OPENROUTER_EMBED_MODEL={router.MODEL}")
     # Load
     p = args.input_path
     if not p.exists():
@@ -373,7 +368,7 @@ def main():
     # Save outputs
     out_dir = args.output_dir
     out_dir.mkdir(parents=True, exist_ok=True)
-    tail = ("openai" if rep=="embedding" else "tfidf")
+    tail = ("openrouter" if rep=="embedding" else "tfidf")
     csv_path = out_dir / f"{output_name}__win_centroid_{rep}_{tail}_w{WINDOW_SIZE}_hop{HOP}.csv"   # Prefix with output_name.
     png_path = out_dir / f"{output_name}.png"
 

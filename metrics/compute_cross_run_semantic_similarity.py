@@ -18,15 +18,17 @@ import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
 
+if __package__:
+    from . import openrouter_client as router
+else:
+    import openrouter_client as router
+
 # ============ Config ============
 # Embedding parameters used when VECTOR_MODE='embed'.
 # Chinese option: 'BAAI/bge-small-zh-v1.5'; multilingual options: 'intfloat/multilingual-e5-small' or 'paraphrase-multilingual-MiniLM-L12-v2'.
-VECTOR_MODE = "embed_openai"   # "embed_local" / "embed_openai" / "tfidf"
+VECTOR_MODE = "embed_openrouter"   # "embed_local" / "embed_openrouter" / "tfidf"
 EMBED_MODEL_NAME = ""
-OPENAI_EMBED_MODEL = "text-embedding-3-large"   # or "text-embedding-3-large"
 EMBED_BATCH_SIZE = 64
-
-
 WINDOW_SIZE = 10
 ROUND_CUTOFF: int | None = None   # Analyze only the first 100 rounds; None means no cutoff
 
@@ -51,37 +53,6 @@ TFIDF_MIN_DF_GLOBAL = 2   # min_df when fitting the vectorizer on all window doc
 rg_order   = re.compile(r"^=+\s*Round\s+(\d+)\s+order", re.IGNORECASE)
 rg_bracket = re.compile(r"^\[Round\s+(\d+)\]", re.IGNORECASE)
 tok_re     = re.compile(TFIDF_TOKEN_PATTERN)
-import os
-from openai import OpenAI
-import numpy as np
-
-# OpenAI API key is supplied through the environment.
-OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "")
-client = OpenAI(api_key=OPENAI_API_KEY)
-
-def build_openai_embeddings(texts, model="text-embedding-3-small", batch_size=128, dims=None):
-    """
-    texts: list[str]
-    model: "text-embedding-3-small" / "text-embedding-3-large"
-    dims: optional; 3-large can use a specified dimension such as 1024.
-    """
-    out = []
-    for i in range(0, len(texts), batch_size):
-        chunk = texts[i:i+batch_size]
-        # Convert blank/None values to a space to avoid 400 responses.
-        safe_chunk = [t if (isinstance(t, str) and t.strip()) else " " for t in chunk]
-        resp = client.embeddings.create(
-            model=model,
-            input=safe_chunk,
-            **({"dimensions": dims} if dims else {})
-        )
-        vecs = [item.embedding for item in resp.data]
-        out.extend(vecs)
-    # Convert to numpy so the later cosine calculation can use a direct dot product.
-    arr = np.array(out, dtype="float32")
-    # OpenAI embeddings are already normalized; the later code can still normalize defensively.
-    return arr
-
 def parse_round_texts(path: Path) -> Dict[int, str]:
     """Parse a log into {round_id: joined_text}, keeping only agent natural-language text."""
     round_texts: Dict[int, List[str]] = {}
@@ -240,19 +211,15 @@ def main():
 
     # 5. Initialize by mode
     embed_model = None
-    openai_client = None
-    openai_embed_batch = None
+    openrouter_embed_batch = None
 
     if VECTOR_MODE == "embed_local":
         from sentence_transformers import SentenceTransformer
         embed_model = SentenceTransformer(EMBED_MODEL_NAME)
 
-    elif VECTOR_MODE == "embed_openai":
+    elif VECTOR_MODE == "embed_openrouter":
 
-        # Suggested setup: set OPENAI_API_KEY=xxxx
-        OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "")
-        openai_client = OpenAI(api_key=OPENAI_API_KEY)
-        OPENAI_MODEL = OPENAI_EMBED_MODEL  # "text-embedding-3-small" / "text-embedding-3-large"
+        client = router.create_client()
 
         # Safe per-window length limit and chunking strategy.
         MAX_WINDOW_CHARS = 300_000
@@ -270,29 +237,25 @@ def main():
 
             vecs = []
             for part in parts:
-                resp = openai_client.embeddings.create(
-                    model=OPENAI_MODEL,
-                    input=[part],
-                )
-                v = np.array(resp.data[0].embedding, dtype=np.float32)
+                v = np.array(router.embed(client, [part])[0], dtype=np.float32)
                 vecs.append(v)
 
             if len(vecs) == 1:
                 return vecs[0]
             return np.mean(vecs, axis=0)
 
-        def openai_embed_batch(texts: List[str]) -> List[List[float]]:
+        def openrouter_embed_batch(texts: List[str]) -> List[List[float]]:
             out: List[List[float]] = []
             for i, t in enumerate(texts):
                 if i % 20 == 0:
-                    print(f"[openai-embed] {i}/{len(texts)} ...")
+                    print(f"[openrouter-embed] {i}/{len(texts)} ...")
                 vec = _embed_one_long(t)
                 out.append(vec.tolist())
             return out
 
 
-    # 5.5 For OpenAI mode, embed all documents once globally.
-    if VECTOR_MODE == "embed_openai":
+    # 5.5 For OpenRouter mode, embed all documents once globally.
+    if VECTOR_MODE == "embed_openrouter":
         docs_master: List[str] = []
         index_map: Dict[Tuple[str, int], int] = {}
         for p in files:
@@ -301,7 +264,7 @@ def main():
                 _doc = doc if doc else " "
                 docs_master.append(_doc)
                 index_map[(p.name, wid)] = idx
-        emb_store = np.asarray(openai_embed_batch(docs_master), dtype=np.float32)
+        emb_store = np.asarray(openrouter_embed_batch(docs_master), dtype=np.float32)
     else:
         emb_store = None
         index_map = {}
@@ -344,7 +307,7 @@ def main():
             Ai = np.asarray(_encode_local(docs_i), dtype=np.float32)
             Bj = np.asarray(_encode_local(docs_j), dtype=np.float32)
 
-        elif VECTOR_MODE == "embed_openai":
+        elif VECTOR_MODE == "embed_openrouter":
             Ai = np.asarray(
                 [emb_store[index_map[(p_i.name, wid)]] for (wid, _, _) in windows],
                 dtype=np.float32,
