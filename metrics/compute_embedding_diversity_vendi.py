@@ -228,14 +228,13 @@ def parse_agent_messages(text: str) -> Tuple[List[ParsedMessage], List[int]]:
     return parsed, sorted(rounds_seen)
 
 
-def parse_transcript(path: Path, spec: RunSpec) -> pd.DataFrame:
+def parse_transcript(path: Path, spec: RunSpec, *, expected_rounds: int = EXPECTED_ROUNDS) -> pd.DataFrame:
     messages, rounds_seen = parse_agent_messages(
         path.read_text(encoding="utf-8", errors="ignore")
     )
-    expected_rounds = list(range(1, EXPECTED_ROUNDS + 1))
-    if rounds_seen != expected_rounds:
+    if rounds_seen != list(range(1, expected_rounds + 1)):
         raise ValueError(
-            f"{spec.filename}: expected rounds 1-{EXPECTED_ROUNDS}, "
+            f"{spec.filename}: expected rounds 1-{expected_rounds}, "
             f"found {len(rounds_seen)} distinct rounds"
         )
     if not messages:
@@ -261,7 +260,8 @@ def parse_transcript(path: Path, spec: RunSpec) -> pd.DataFrame:
         )
     frame = pd.DataFrame(rows)
     observed_windows = sorted(frame["window_id"].astype(int).unique().tolist())
-    if observed_windows != list(range(1, EXPECTED_WINDOWS + 1)):
+    window_count = (expected_rounds + WINDOW_SIZE_ROUNDS - 1) // WINDOW_SIZE_ROUNDS
+    if observed_windows != list(range(1, window_count + 1)):
         raise ValueError(f"{spec.filename}: incomplete 10-round interval coverage")
     return frame
 
@@ -625,6 +625,7 @@ def build_manifest(input_dir: Path) -> pd.DataFrame:
 
 def compute_all_intervals(
     prepared_runs: Sequence[Tuple[RunSpec, pd.DataFrame, np.ndarray]],
+    *, windows: Sequence[int] = range(1, EXPECTED_WINDOWS + 1),
 ) -> pd.DataFrame:
     rng = np.random.default_rng(RAREFACTION_RANDOM_SEED)
     output_rows: List[Dict[str, object]] = []
@@ -635,7 +636,7 @@ def compute_all_intervals(
         prepared_runs,
         key=lambda item: item[0].run_id,
     ):
-        for window_id in range(1, EXPECTED_WINDOWS + 1):
+        for window_id in windows:
             group = metadata.loc[metadata["window_id"].astype(int).eq(window_id)]
             group = group.sort_values("message_index_within_run", kind="stable")
             n_utterances = int(len(group))
@@ -668,7 +669,7 @@ def compute_all_intervals(
                 }
             )
     result = pd.DataFrame(output_rows)
-    expected_rows = len(COHORT) * EXPECTED_WINDOWS
+    expected_rows = len(prepared_runs) * len(windows)
     if len(result) != expected_rows:
         raise RuntimeError(f"Expected {expected_rows} output rows, found {len(result)}")
     return result

@@ -4,6 +4,7 @@ from concurrent.futures import Future
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import StringIO
 import json
+import logging
 import os
 from pathlib import Path
 from queue import Queue
@@ -11,10 +12,14 @@ import re
 import signal
 from tempfile import NamedTemporaryFile
 from threading import Lock, Thread
+from time import monotonic
 
 from .config import OUTPUT_LOG, REFEREE_MODEL, TOTAL_ROUND
 from .environment import Environment
 from .referee import RefereeAgent
+
+
+logger = logging.getLogger(__name__)
 
 
 class Conflict(ValueError):
@@ -124,6 +129,7 @@ class Session:
         self.closed = False
         self.completed_rounds = []
         self.env = Environment()
+        self.next_status_log = monotonic() + 10
         self.number = 0
         self.start_round()
 
@@ -133,6 +139,16 @@ class Session:
         self.pending = set()
         self.invitation = False
         self.env.action_log.clear()
+        logger.info("Round %d/%d in progress", self.number, self.rounds)
+
+    def log_status_if_due(self):
+        now = monotonic()
+        if now < self.next_status_log:
+            return
+        with self.lock:
+            state = "complete" if self.status()["complete"] else "in progress"
+            logger.info("Round %d/%d %s", self.number, self.rounds, state)
+        self.next_status_log = now + 10
 
     def status(self):
         return dict(round=self.number, rounds=self.rounds, order=self.order.copy(),
@@ -186,11 +202,13 @@ class Session:
                     self.publish(record)
                 else:
                     self.completed_rounds.append(record)
-                    self.start_round()
-                    return
             except Exception:
                 self.env.action_log.pop()
                 raise
+            logger.info("Round %d/%d complete", self.number, self.rounds)
+            if self.number < self.rounds:
+                self.start_round()
+                return
         self.order = order
         self.pending = pending
         self.invitation = invitation
@@ -231,6 +249,8 @@ class Session:
 
 
 def main():
+    logging.basicConfig(format="%(message)s")
+    logger.setLevel(logging.INFO)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--agents", nargs="+", required=True)
     parser.add_argument("--rounds", type=int, default=TOTAL_ROUND)
@@ -260,6 +280,7 @@ def main():
                 print(json.dumps(session.status()), flush=True)
                 while not stopping:
                     server.handle_request()
+                    session.log_status_if_due()
         except KeyboardInterrupt:
             pass
         except (ValueError, OSError) as exc:

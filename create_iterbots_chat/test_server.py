@@ -27,6 +27,38 @@ class Tests(unittest.TestCase):
     def setUp(self):
         self.output = Path(self.enterContext(TemporaryDirectory())) / "transcript.txt"
 
+    @patch(f"{Session.__module__}.monotonic", side_effect=[0, 9, 10, 19, 20])
+    def test_periodic_status(self, clock):
+        referee = Mock()
+        referee.parse_text.side_effect = classification
+        session = Session(["ALPHA"], 1, referee, self.output)
+        with self.assertLogs(Session.__module__, level="INFO") as logs:
+            session.log_status_if_due()
+            self.assertFalse(logs.records)
+            session.log_status_if_due()
+            session.accept("ALPHA", "quiet")
+            session.log_status_if_due()
+            self.assertEqual(len(logs.records), 2)
+            session.log_status_if_due()
+        self.assertEqual([record.getMessage() for record in logs.records], [
+            "Round 1/1 in progress", "Round 1/1 complete", "Round 1/1 complete",
+        ])
+
+    def test_round_logs(self):
+        referee = Mock()
+        referee.parse_text.side_effect = classification
+        with self.assertLogs(Session.__module__, level="INFO") as logs:
+            session = Session(NAMES, 2, referee, self.output)
+            for number in (1, 2):
+                session.accept("ALPHA", "quiet")
+                session.accept("BRAVO", "quiet")
+                session.accept("GAMMA", "direct")
+                self.assertEqual(len(logs.records), 2 * number - 1)
+                session.accept("BRAVO", "yes")
+        self.assertEqual([record.getMessage() for record in logs.records], [
+            "Round 1/2 in progress", "Round 1/2 complete",
+            "Round 2/2 in progress", "Round 2/2 complete",
+        ])
 
     def test_matches_simulation(self):
         env = Environment()
